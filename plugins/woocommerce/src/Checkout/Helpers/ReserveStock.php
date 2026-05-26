@@ -554,6 +554,53 @@ final class ReserveStock {
 		//   in scenario 2.
 		//   v2 + LOCK IN SHARE MODE matches v1 correctness while fixing v1's Test B
 		//   contention: S locks on orders are compatible across concurrent checkouts.
+		//
+		// -----------------------------------------------------------------------
+		// Practical user-land improvements of v2 over v1
+		// -----------------------------------------------------------------------
+		//
+		// Scenario 1 — Flash sale, same product, many concurrent buyers:
+		//   100 customers hit "Place Order" simultaneously for the last 10 units of
+		//   a limited product. Each checkout calls reserve_stock_for_product(), which
+		//   reads all pending reservations for that product and joins to wc_orders to
+		//   filter by status.
+		//   v1: every reservation query X-locks the same set of wc_orders rows (all
+		//   pending orders with a reservation for that product). Each checkout holds
+		//   those X locks for its full transaction duration (~100–500ms). Since X locks
+		//   are exclusive, all other checkouts queue behind each other on the orders
+		//   row, making the effective wait time O(N × transaction_duration).
+		//   v2: those wc_orders rows are S-locked instead. Concurrent checkouts still
+		//   serialize through the wp_postmeta X lock for the stock value (the primary
+		//   correctness gate), but their S locks on wc_orders are compatible with each
+		//   other. The queue on the orders row is eliminated; payment_complete for any
+		//   of those orders waits only for the current holder, not the full queue.
+		//
+		// Scenario 2 — Payment gateway callback during flash sale:
+		//   Customer A completes payment for order 222 (contains the hot product).
+		//   payment_complete() calls $order->set_status('wc-processing'), which issues
+		//   UPDATE wp_wc_orders SET status='wc-processing' WHERE id=222.
+		//   v1: this UPDATE needs an X lock on order 222. Any concurrent reservation
+		//   query that matched order 222 in its join already holds an X lock on it.
+		//   With N concurrent checkouts serializing, the gateway callback waits up to
+		//   N × transaction_duration. If the gateway's callback timeout is shorter
+		//   (common: 30s), it marks the payment as failed and may retry or reverse it.
+		//   v2: the UPDATE still waits for any S lock holders, but S locks from
+		//   concurrent checkouts are compatible with each other so they overlap rather
+		//   than queue. The wait is bounded by one transaction duration, not N.
+		//
+		// Scenario 3 — Multi-product cart, concurrent buyers:
+		//   Two customers each have a cart with products A and B. Customer 1 is
+		//   reserving product A; Customer 2 is reserving product B. Both products have
+		//   a reservation row for the other customer's pending draft order.
+		//   v1: reserving product A X-locks the draft order row for Customer 2's order;
+		//   reserving product B X-locks the draft order row for Customer 1's order.
+		//   If they run concurrently, each holds an X lock the other needs — deadlock
+		//   (or at minimum serialization if the optimizer acquires locks in the same
+		//   order). The existing retry loop handles deadlocks, but adds latency.
+		//   v2: both hold S locks on each other's order rows. S+S is compatible;
+		//   no deadlock, no serialization on the orders row. The only remaining
+		//   serialization is through the wp_postmeta stock row for each product,
+		//   which is correct and necessary.
 		// -----------------------------------------------------------------------
 
 		// Backward compatibility (legacy): We cannot determine whether the filter was introduced before or after
