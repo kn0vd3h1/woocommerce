@@ -598,7 +598,7 @@ final class ReserveStock {
 		// Performance note: Using 'SELECT DISTINCT' in the nested query is intended to influence the query optimizer and
 		// prevent an inner join, which could lock rows in the orders table. 'STRAIGHT_JOIN' ensures the optimizer maintains
 		// the join order. Since 'wc_reserved_stock' contains fewer rows, it is the primary performance driver in this query.
-		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$query = $wpdb->prepare(
 			"
 				SELECT COALESCE( SUM( reserved_stock.stock_quantity ), 0 )
@@ -616,6 +616,7 @@ final class ReserveStock {
 		);
 		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
-		return $query;
+		// Performance note: Using 'LOCK IN SHARE MODE' to rule out orders outdated data (bypass MVCC snapshot).
+		return $query . ( $with_lock ? ' LOCK IN SHARE MODE' : '' );
 	}
 }
