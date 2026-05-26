@@ -483,10 +483,8 @@ final class ReserveStock {
 			$stock_quantity
 		);
 		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-
-		// Reliability: high concurrency on the same product reservation can trigger deadlocks (error codes 1213 and 1205) or stale data errors (error code 1020).
-		// We currently do not have a reliable method to identify lock errors. The $wpdb interface does not consistently provide
-		// error codes, and error messages can vary by database locale. Previously, we matched messages to 'try restarting transaction'.
+		// Retry operations in high-contention environments when error codes 1213, 1205, or 1020 occur. Because error messages
+		// may be localized, and we do not have a reliable way to identify error codes, we use a generalized approach here.
 		for ( $attempt = 0; $attempt < 3; ++$attempt ) {
 			$result = $wpdb->query( $sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 			if ( false !== $result ) {
