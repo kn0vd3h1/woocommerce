@@ -58,7 +58,7 @@ final class ReserveStock {
 
 		return wc_stock_amount(
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
-			$wpdb->get_var( $this->get_query_for_reserved_stock( $product->get_stock_managed_by_id(), $exclude_order_id ) )
+			$wpdb->get_var( $this->get_query_for_reserved_stock( $product->get_stock_managed_by_id(), $exclude_order_id, false ) )
 		);
 	}
 
@@ -217,7 +217,7 @@ final class ReserveStock {
 		global $wpdb;
 
 		$query_for_stock          = \WC_Data_Store::load( 'product' )->get_query_for_stock( $product_id );
-		$query_for_reserved_stock = $this->get_query_for_reserved_stock( $product_id, $order->get_id() );
+		$query_for_reserved_stock = $this->get_query_for_reserved_stock( $product_id, $order->get_id(), true );
 
 		// -------------------------------------------------------------------------
 		// What this statement does
@@ -512,22 +512,31 @@ final class ReserveStock {
 	 * Returns query statement for getting reserved stock of a product.
 	 *
 	 * @param int $product_id       Product ID.
-	 * @param int $exclude_order_id Optional order to exclude from the results.
+	 * @param int $exclude_order_id Order to exclude from the results.
+	 * @param bool $with_lock       Whethere to lock the stock reservation rows.
 	 * @return string               Query statement.
 	 */
-	private function get_query_for_reserved_stock( $product_id, $exclude_order_id = 0 ): string {
+	private function get_query_for_reserved_stock( $product_id, $exclude_order_id, $with_lock ): string {
 		// Backward compatibility (legacy): We cannot determine whether the filter was introduced before or after
 		// query optimization, so the older version of the query will be used in both cases. The filter appears to
 		// have been introduced with HPOS, and stores that have fully adopted HPOS are unlikely to use it.
 		if ( has_filter( 'woocommerce_query_for_reserved_stock' ) ) {
-			return $this->get_query_for_reserved_stock_v1( $product_id, $exclude_order_id );
+			return $this->get_query_for_reserved_stock_v1( $product_id, $exclude_order_id, $with_lock );
 		}
 
 		// The optimized query version does not block draft order creation or status transitions.
-		return $this->get_query_for_reserved_stock_v2( $product_id, $exclude_order_id );
+		return $this->get_query_for_reserved_stock_v2( $product_id, $exclude_order_id, $with_lock );
 	}
 
-	private function get_query_for_reserved_stock_v1( $product_id, $exclude_order_id ): string {
+	/**
+	 * Returns query statement for getting reserved stock of a product (V1 is prone to locking orders table rows).
+	 *
+	 * @param int $product_id       Product ID.
+	 * @param int $exclude_order_id Order to exclude from the results.
+	 * @param bool $with_lock       Whethere to lock the stock reservation rows.
+	 * @return string               Query statement.
+	 */
+	private function get_query_for_reserved_stock_v1( $product_id, $exclude_order_id, $with_lock ): string {
 		global $wpdb;
 
 		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
@@ -564,12 +573,21 @@ final class ReserveStock {
 		 */
 		$query =  apply_filters( 'woocommerce_query_for_reserved_stock', $query, $product_id, $exclude_order_id );
 
-		return $query . ' FOR UPDATE';
+		return $query . ( $with_lock ? ' FOR UPDATE' : '' );
 	}
 
-	private function get_query_for_reserved_stock_v2( $product_id, $exclude_order_id ): string {
+	/**
+	 * Returns query statement for getting reserved stock of a product (V2 is optimized to avoid locking orders table rows).
+	 *
+	 * @param int $product_id       Product ID.
+	 * @param int $exclude_order_id Order to exclude from the results.
+	 * @param bool $with_lock       Whethere to lock the stock reservation rows.
+	 * @return string               Query statement.
+	 */
+	private function get_query_for_reserved_stock_v2( $product_id, $exclude_order_id, $with_lock ): string {
 		global $wpdb;
 
+		$lock = $with_lock ? 'FOR UPDATE' : '';
 		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
 			$join = "{$wpdb->prefix}wc_orders orders ON reserved_stock.order_id = orders.id";
 		} else {
@@ -585,9 +603,9 @@ final class ReserveStock {
 				SELECT COALESCE( SUM( reserved_stock.stock_quantity ), 0 )
 				FROM (
 					SELECT DISTINCT order_id, stock_quantity
-					FROM wc_reserved_stock
+					FROM $wpdb->wc_reserved_stock
 					WHERE product_id = %d AND expires > NOW() AND order_id != %d
-					FOR UPDATE
+					$lock
 				) reserved_stock
 				STRAIGHT_JOIN $join
 				WHERE orders.status IN ( 'wc-checkout-draft', '" . OrderInternalStatus::PENDING . "' )
