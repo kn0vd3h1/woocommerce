@@ -559,7 +559,7 @@ final class ReserveStock {
 		// Practical user-land improvements of v2 over v1
 		// -----------------------------------------------------------------------
 		//
-		// Scenario 1 — Flash sale, same product, many concurrent buyers:
+		// Scenario 1 — Flash sale, same product, many concurrent buyers (Test B):
 		//   100 customers hit "Place Order" simultaneously for the last 10 units of
 		//   a limited product. Each checkout calls reserve_stock_for_product(), which
 		//   reads all pending reservations for that product and joins to wc_orders to
@@ -575,7 +575,7 @@ final class ReserveStock {
 		//   other. The queue on the orders row is eliminated; payment_complete for any
 		//   of those orders waits only for the current holder, not the full queue.
 		//
-		// Scenario 2 — Payment gateway callback during flash sale:
+		// Scenario 2 — Payment gateway callback during flash sale (Test A):
 		//   Customer A completes payment for order 222 (contains the hot product).
 		//   payment_complete() calls $order->set_status('wc-processing'), which issues
 		//   UPDATE wp_wc_orders SET status='wc-processing' WHERE id=222.
@@ -588,7 +588,7 @@ final class ReserveStock {
 		//   concurrent checkouts are compatible with each other so they overlap rather
 		//   than queue. The wait is bounded by one transaction duration, not N.
 		//
-		// Scenario 3 — Multi-product cart, concurrent buyers:
+		// Scenario 3 — Multi-product cart, concurrent buyers (Test B):
 		//   Two customers each have a cart with products A and B. Customer 1 is
 		//   reserving product A; Customer 2 is reserving product B. Both products have
 		//   a reservation row for the other customer's pending draft order.
