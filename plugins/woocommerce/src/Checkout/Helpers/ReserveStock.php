@@ -516,7 +516,7 @@ final class ReserveStock {
 	 * @param bool $with_lock       Whethere to lock the stock reservation rows.
 	 * @return string               Query statement.
 	 */
-	private function get_query_for_reserved_stock( $product_id, $exclude_order_id, $with_lock ): string {
+	private function get_query_for_reserved_stock( $product_id, $exclude_order_id, bool $with_lock ): string {
 		// Backward compatibility (legacy): We cannot determine whether the filter was introduced before or after
 		// query optimization, so the older version of the query will be used in both cases. The filter appears to
 		// have been introduced with HPOS, and stores that have fully adopted HPOS are unlikely to use it.
@@ -536,7 +536,7 @@ final class ReserveStock {
 	 * @param bool $with_lock       Whethere to lock the stock reservation rows.
 	 * @return string               Query statement.
 	 */
-	private function get_query_for_reserved_stock_v1( $product_id, $exclude_order_id, $with_lock ): string {
+	private function get_query_for_reserved_stock_v1( $product_id, $exclude_order_id, bool $with_lock ): string {
 		global $wpdb;
 
 		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
@@ -584,10 +584,11 @@ final class ReserveStock {
 	 * @param bool $with_lock       Whethere to lock the stock reservation rows.
 	 * @return string               Query statement.
 	 */
-	private function get_query_for_reserved_stock_v2( $product_id, $exclude_order_id, $with_lock ): string {
+	private function get_query_for_reserved_stock_v2( $product_id, $exclude_order_id, bool $with_lock ): string {
 		global $wpdb;
 
-		$lock = $with_lock ? 'FOR UPDATE' : '';
+		$pending = OrderInternalStatus::PENDING;
+		$lock    = $with_lock ? 'FOR UPDATE' : '';
 		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
 			$join = "{$wpdb->prefix}wc_orders orders ON reserved_stock.order_id = orders.id";
 		} else {
@@ -608,7 +609,7 @@ final class ReserveStock {
 					$lock
 				) reserved_stock
 				STRAIGHT_JOIN $join
-				WHERE orders.status IN ( 'wc-checkout-draft', '" . OrderInternalStatus::PENDING . "' )
+				WHERE orders.status IN ( 'wc-checkout-draft', '$pending' )
 			",
 			$product_id,
 			$exclude_order_id
