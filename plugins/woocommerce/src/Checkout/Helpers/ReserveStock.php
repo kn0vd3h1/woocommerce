@@ -522,30 +522,37 @@ final class ReserveStock {
 		// -----------------------------------------------------------------------
 		//
 		// Test A — Concurrent UPDATE on matched order rows blocked while lock held 4s:
-		//   v1 FOR UPDATE:           3997ms
-		//   v2 LOCK IN SHARE MODE:   3993ms
-		//   → No practical difference; both block writes for the transaction duration.
+		//   v1 FOR UPDATE:                    3997ms
+		//   v2 LOCK IN SHARE MODE:            3993ms
+		//   v1 flat + LOCK IN SHARE MODE:     3998ms
+		//   → No practical difference across all variants; any lock type blocks writes
+		//     for the full transaction duration.
 		//
 		// Test B — Two concurrent checkouts on DIFFERENT products, same order:
-		//   v1 FOR UPDATE:           A=1ms,    B=2007ms  (X locks serialize on orders row)
-		//   v2 LOCK IN SHARE MODE:   A=1ms,    B=1ms     (S locks are compatible)
-		//   → v2 eliminates cross-product serialization through the orders row.
+		//   v1 FOR UPDATE:                    A=1ms,  B=2007ms  (X locks serialize on orders row)
+		//   v2 LOCK IN SHARE MODE:            A=1ms,  B=1ms     (S locks are compatible)
+		//   v1 flat + LOCK IN SHARE MODE:     A=1ms,  B=1ms     (S locks are compatible)
+		//   → Both LOCK IN SHARE MODE variants eliminate cross-product serialization.
+		//     v1 flat + LISM is identical to v2 + LISM with no subquery complexity needed.
 		//
 		// Test C — MVCC staleness / error 1020:
 		//   Scenario 1: outside INSERTs a new wc-pending order+reservation after snapshot
-		//     MVCC only (no lock):         1.0   — misses new row (safe, under-counts)
-		//     v1 FOR UPDATE:               ERROR 1020 on wp_wc_reserved_stock
-		//     v2 baseline (no outer lock): ERROR 1020 on wp_wc_reserved_stock
-		//     v2 + LOCK IN SHARE MODE:     ERROR 1020 on wp_wc_reserved_stock
-		//   → All locking variants behave identically; LOCK IN SHARE MODE adds nothing here.
+		//     MVCC only (no lock):             1.0   — misses new row (safe, under-counts)
+		//     v1 FOR UPDATE:                   ERROR 1020 on wp_wc_reserved_stock
+		//     v2 baseline (no outer lock):     ERROR 1020 on wp_wc_reserved_stock
+		//     v2 + LOCK IN SHARE MODE:         ERROR 1020 on wp_wc_reserved_stock
+		//     v1 flat + LOCK IN SHARE MODE:    ERROR 1020 on wp_wc_reserved_stock
+		//   → All locking variants behave identically.
 		//
 		//   Scenario 2: outside UPDATEs order status wc-pending→wc-processing after snapshot
-		//     MVCC only (no lock):         1.0   — stale snapshot, overcounts (oversell)
-		//     v1 FOR UPDATE:               ERROR 1020 on wp_wc_orders
-		//     v2 baseline (no outer lock): 1.0   — stale snapshot, overcounts (oversell)
-		//     v2 + LOCK IN SHARE MODE:     ERROR 1020 on wp_wc_orders
-		//   → v1 and v2+LISM are identical: both throw 1020 instead of silently
-		//     overcounting. v2 baseline is the only variant with a silent oversell path.
+		//     MVCC only (no lock):             1.0   — stale snapshot, overcounts (oversell)
+		//     v1 FOR UPDATE:                   ERROR 1020 on wp_wc_orders
+		//     v2 baseline (no outer lock):     1.0   — stale snapshot, overcounts (oversell)
+		//     v2 + LOCK IN SHARE MODE:         ERROR 1020 on wp_wc_orders
+		//     v1 flat + LOCK IN SHARE MODE:    ERROR 1020 on wp_wc_orders
+		//   → v1 flat + LISM is identical to v2 + LISM: both throw 1020 rather than
+		//     silently overcounting. v2 baseline remains the only variant with a silent
+		//     oversell path.
 		//
 		// Summary:
 		//   v1 is correct (throws 1020 on stale order status) but serializes unrelated
@@ -554,6 +561,8 @@ final class ReserveStock {
 		//   in scenario 2.
 		//   v2 + LOCK IN SHARE MODE matches v1 correctness while fixing v1's Test B
 		//   contention: S locks on orders are compatible across concurrent checkouts.
+		//   v1 flat + LOCK IN SHARE MODE produces identical results to v2 + LOCK IN
+		//   SHARE MODE across all three tests, with no subquery machinery required.
 		//
 		// -----------------------------------------------------------------------
 		// Practical user-land improvements of v2 over v1
