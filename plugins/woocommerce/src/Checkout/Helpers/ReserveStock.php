@@ -473,7 +473,7 @@ final class ReserveStock {
 			"
 			INSERT INTO {$wpdb->wc_reserved_stock} ( `order_id`, `product_id`, `stock_quantity`, `timestamp`, `expires` )
 			SELECT %d, %d, %d, NOW(), ( NOW() + INTERVAL %d MINUTE ) FROM DUAL
-			WHERE ( $query_for_stock FOR UPDATE ) - ( $query_for_reserved_stock ) >= %d
+			WHERE ( $query_for_stock FOR UPDATE ) - ( $query_for_reserved_stock LOCK IN SHARE MODE ) >= %d
 			ON DUPLICATE KEY UPDATE `expires` = VALUES( `expires` ), `stock_quantity` = VALUES( `stock_quantity` )
 			",
 			$order->get_id(),
@@ -484,7 +484,7 @@ final class ReserveStock {
 		);
 		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
-		// Reliability: high concurrency on the same product reservation can trigger deadlocks (error codes 1213 and 1205).
+		// Reliability: high concurrency on the same product reservation can trigger deadlocks (error codes 1213 and 1205) or stale data errors (error code 1020).
 		// We currently do not have a reliable method to identify lock errors. The $wpdb interface does not consistently provide
 		// error codes, and error messages can vary by database locale. Previously, we matched messages to 'try restarting transaction'.
 		for ( $attempt = 0; $attempt < 3; ++$attempt ) {
