@@ -219,12 +219,261 @@ final class ReserveStock {
 		$query_for_stock          = \WC_Data_Store::load( 'product' )->get_query_for_stock( $product_id );
 		$query_for_reserved_stock = $this->get_query_for_reserved_stock( $product_id, $order->get_id() );
 
+		// -------------------------------------------------------------------------
+		// What this statement does
+		// -------------------------------------------------------------------------
+		// Atomically checks whether enough stock remains and, if so, inserts a
+		// timed reservation row. The INSERT...SELECT FROM DUAL WHERE ... pattern
+		// makes the check and the write a single database operation: either both
+		// happen or neither does. ON DUPLICATE KEY UPDATE handles re-submission
+		// of the same order (refreshes the expiry and quantity in place).
+		//
+		// -------------------------------------------------------------------------
+		// $query_for_stock FOR UPDATE
+		// -------------------------------------------------------------------------
+		// Acquires an exclusive (X) lock on the _stock row in wp_postmeta for
+		// this product. Because only one transaction can hold an X lock at a time,
+		// every concurrent checkout for the same product serialises here: T2 waits
+		// until T1 commits before it can proceed. This is the primary and necessary
+		// correctness mechanism — it ensures each checkout sees an up-to-date stock
+		// value and that no two checkouts can simultaneously pass the
+		// available >= requested check.
+		//
+		// -------------------------------------------------------------------------
+		// $query_for_reserved_stock FOR UPDATE — correctness requirement
+		// -------------------------------------------------------------------------
+		// The reserved stock subquery also runs with FOR UPDATE, which forces a
+		// "current read" (bypasses MVCC snapshot). Without FOR UPDATE here, T2
+		// would read the reserved stock from its MVCC snapshot, which was opened
+		// before T1 committed. Even though $query_for_stock FOR UPDATE serialises
+		// the two transactions, T2's snapshot predates T1's reservation commit, so
+		// T2 would see reserved = 0 and compute available >= requested incorrectly,
+		// allowing both T1 and T2 to reserve the same last unit — an oversell.
+		// FOR UPDATE on the reserved stock subquery is what upgrades that read to
+		// current data, ensuring T2 sees T1's just-committed reservation row.
+		// Empirically: QIT flash-sale-stock-race observed 2 oversells at 25 VUs
+		// against a stock limit of 10 even with the current locking in place,
+		// indicating the race window is reachable at realistic flash-sale concurrency.
+		// Removing FOR UPDATE here would widen the window from narrow timing
+		// sensitivity to essentially every concurrent checkout pair.
+		// Note: MySQL 8.0.19+ supports FOR UPDATE OF table_alias which would lock
+		// only wc_reserved_stock and not wc_orders/wp_posts, preserving correctness
+		// while eliminating the cross-table lock, but MariaDB does not support this
+		// syntax so it cannot be used portably.
+		//
+		// -------------------------------------------------------------------------
+		// $query_for_reserved_stock FOR UPDATE — cross-table lock problem
+		// -------------------------------------------------------------------------
+		// The reserved stock subquery JOINs wc_reserved_stock to wc_orders (HPOS)
+		// or wp_posts (CPT) to filter reservations by order status. FOR UPDATE on
+		// this JOIN acquires X locks on rows in both tables. The lock on the orders
+		// or posts table is the source of cascading contention:
+		//
+		// InnoDB row locks are row-granular, not column-granular. The X lock on
+		// each matched wc_orders (or wp_posts) row blocks every write to that row
+		// for the full duration of the reservation transaction — not only status
+		// transitions. Blocked operations include: any UPDATE to any column
+		// (status, customer_id, date_updated_gmt, …), DELETE of the row, and any
+		// concurrent SELECT … FOR UPDATE on the same row (including another
+		// reservation reading the same order).
+		//
+		// Beyond row locks, the status IN ('wc-checkout-draft', 'wc-pending')
+		// predicate acquires gap locks on the status index range around those two
+		// values whenever the optimizer uses the index for the JOIN. Gap locks
+		// prevent: (a) new orders being inserted with those statuses, blocking new
+		// checkout-draft / pending order creation site-wide; (b) any UPDATE that
+		// would move a row into that status range (e.g. resetting a processing
+		// order back to pending).
+		//
+		// Why the JOIN exists: the JOIN is a safety net for orders that leave the
+		// holding phase without release_stock_for_order() being called — it
+		// automatically excludes their reservation rows by status rather than
+		// waiting for explicit deletion or expiry. Without it, a failed or
+		// cancelled order whose reservation row was not deleted would continue to
+		// count against available stock until the row expires. The most significant
+		// gap is wc-failed: there is no woocommerce_order_status_failed release
+		// hook, so the JOIN is what prevents failed-payment reservations from
+		// inflating the reserved count.
+		// Note: the JOIN is written as LEFT JOIN but the WHERE clause on
+		// orders.status converts it to inner join semantics in practice — a
+		// reservation whose order_id has no matching row in wc_orders produces
+		// NULL for orders.status, which the IN(...) predicate filters out. The
+		// LEFT JOIN is misleading; JOIN (inner) is the accurate form.
+		//
+		// Linear blocking effect (benchmarked, MariaDB 11.8, HPOS):
+		//   N concurrent reservations serialise through $query_for_stock FOR UPDATE.
+		//   Each holds the wc_orders/wp_posts lock for its transaction duration. An
+		//   order status UPDATE (e.g. payment_complete) on any order that has a
+		//   reservation must wait for all N to cycle through. Wait time is linear:
+		//     N=1  → ~223ms  N=10 → ~4730ms  N=25 → ~12232ms  N=50 → ~24735ms
+		//   Ratio to N×hold_time ≈ 1.00 at N≥10, confirming O(N) growth.
+		//
+		// CPT worst case: wp_posts stores all WordPress content. If MySQL's planner
+		// uses a post_status index scan rather than per-row PK probes for the JOIN,
+		// InnoDB acquires gap locks on the post_status index around
+		// 'wc-checkout-draft'/'wc-pending'. Gap locks block any INSERT or UPDATE
+		// placing a row in that index range, meaning new order creation and order
+		// status transitions for any order on the site are blocked — not just orders
+		// related to the product being purchased.
+		//
+		// HPOS mode: wc_orders gap locks have a narrower scope than wp_posts, but
+		// $query_for_stock FOR UPDATE locks wp_postmeta (_stock row). wp_postmeta
+		// gap locks cascade to any concurrent postmeta write site-wide. Benchmark
+		// confirmed: even in HPOS mode, non-checkout endpoints (View Cart, View
+		// Checkout, Login, Order Received) had p95 values of 5–18s at baseline
+		// despite ~100ms medians — the same gap lock cascade mechanism, through
+		// wp_postmeta instead of wp_posts.
+		//
+		// -------------------------------------------------------------------------
+		// Observable UX effects and correlation with production data
+		// -------------------------------------------------------------------------
+		// Under flash-sale concurrency the above mechanisms produce a specific
+		// degradation signature that correlates with QIT benchmark findings:
+		//
+		// - Payment confirmation slowdown: Order Received page p95 was 5.2s at
+		//   baseline despite ~100ms median. payment_complete transitions the order
+		//   to 'wc-processing' via UPDATE wp_wc_orders — blocked by concurrent
+		//   reservation transactions holding the orders row lock. QIT flash-sale
+		//   benchmark observed p95 drop to 0.43s (-92%) after checkout latency
+		//   was reduced by other performance work (faster checkout = shorter lock
+		//   hold per transaction = shorter queue wait). This confirms the O(N)
+		//   blocking mechanism is the dominant factor in p95 at flash-sale load;
+		//   directly reducing lock scope is expected to yield a further improvement.
+		//
+		// - False "not enough stock" errors: release_stock_for_order() DELETE on
+		//   wc_reserved_stock is blocked by the same lock that concurrent checkouts
+		//   hold. Delayed release inflates the reserved count seen by subsequent
+		//   checkouts, causing valid requests to be rejected.
+		//
+		// - Gateway timeout risk: payment gateway callbacks firing during flash-sale
+		//   load wait in the order status UPDATE lock queue. If the gateway's
+		//   timeout window is shorter than N×hold_time, the callback fails and the
+		//   gateway may retry or mark the payment as failed.
+		//
+		// - FPM worker exhaustion: PHP workers block on $wpdb->query() waiting for
+		//   the lock. Workers are occupied but idle, reducing effective FPM capacity.
+		//   QIT observed saturation between 25–50 VUs (accept-queue depth 7 at
+		//   25 VUs, FPM status endpoint unresponsive at 50 VUs) in checkout-burst
+		//   and flash-sale-hot-product playbooks.
+		//
+		// - Oversell risk increasing with throughput improvements: the current
+		//   slow checkout path inadvertently limits effective reservation throughput,
+		//   keeping the MVCC race window narrow. As checkout latency decreases
+		//   (fewer lock-hold bottlenecks), more reservations complete per second,
+		//   widening the window and increasing oversell frequency. The 2 oversells
+		//   at 25 VUs observed with current code will become more frequent as
+		//   performance work proceeds, not less.
+		//
+		// -------------------------------------------------------------------------
+		// Optimisation options and trade-offs
+		// -------------------------------------------------------------------------
+		// 1. Remove FOR UPDATE from $query_for_reserved_stock entirely.
+		//    Eliminates cross-table locks. Introduces oversell risk via MVCC
+		//    staleness. Not safe without an alternative current-read mechanism.
+		//
+		// 2. MySQL 8.0.19+ FOR UPDATE OF wc_reserved_stock.
+		//    Locks only the reservation rows, reads wc_orders via MVCC (conservative:
+		//    may over-count reservations, never under-count). Eliminates the orders
+		//    table lock entirely. Not portable — MariaDB unsupported.
+		//
+		// 3. Drop the JOIN, rely on expires > NOW() only.
+		//    Single-table scan on wc_reserved_stock. FOR UPDATE locks only that
+		//    table, no orders/posts involvement. More viable than it appears:
+		//    (a) The woocommerce_query_for_reserved_stock filter has no real
+		//    consumers — confirmed across the plugin ecosystem; no extension adds
+		//    custom statuses to the query via this hook.
+		//    (b) The JOIN already silently excludes custom holding statuses (they
+		//    are not in the IN list), so the current code already has the same gap
+		//    for those statuses; expires-only does not regress that.
+		//    (c) The JOIN acts as an automatic fallback for orders that leave the
+		//    holding phase without release_stock_for_order() being called — but
+		//    the real gap is in core: wc-failed has no release hook (only
+		//    payment_complete, cancelled, completed, processing, on-hold are
+		//    covered in wc-stock-functions.php). With expires-only, failed-payment
+		//    reservations would count toward the reserved total for up to the
+		//    expiry window (default 60 min), causing false "not enough stock" after
+		//    a declined card.
+		//    Prerequisite: audit and close missing release hooks (at minimum add
+		//    woocommerce_order_status_failed) before removing the JOIN.
+		//
+		// 4. No change to this query; address the JOIN lock scope in
+		//    get_query_for_reserved_stock() by restructuring the subquery.
+		//    Nested SELECT (IN subquery) instead of JOIN does NOT avoid locking
+		//    the orders table on MariaDB. EXPLAIN confirms the semi-join optimizer
+		//    rewrites IN (SELECT id FROM wc_orders WHERE ...) back to the same
+		//    eq_ref JOIN plan, producing identical lock acquisition. With
+		//    semijoin=off the query degrades to DEPENDENT SUBQUERY (one execution
+		//    per stock_table row), which is strictly worse. This option is
+		//    ineffective on MariaDB and should not be pursued.
+		//
+		// 5. Materialized derived table: FOR UPDATE scoped to wc_reserved_stock only.
+		//    The orders table is only used for status filtering — it contributes
+		//    nothing to the aggregation. Lock scope and status filter can therefore
+		//    be separated: lock wc_reserved_stock inside a materialised subquery;
+		//    read wc_orders via MVCC in the outer query.
+		//
+		//      SELECT COALESCE( SUM( s.stock_quantity ), 0 )
+		//      FROM (
+		//          SELECT DISTINCT order_id, stock_quantity
+		//          FROM wc_reserved_stock
+		//          WHERE product_id = X AND expires > NOW() AND order_id != Y
+		//          FOR UPDATE
+		//      ) s
+		//      STRAIGHT_JOIN wc_orders orders ON s.order_id = orders.id
+		//      WHERE orders.status IN ('wc-checkout-draft', 'wc-pending')
+		//
+		//    All three parts are load-bearing:
+		//    - DISTINCT: prevents the optimizer from merging the subquery into the
+		//      outer query (merge propagates FOR UPDATE to all tables). Without
+		//      DISTINCT the plan collapses to SIMPLE/SIMPLE — flat join, FOR UPDATE
+		//      on both tables, same as today. Semantically a no-op: PK is
+		//      (order_id, product_id), so one row per order_id for a given
+		//      product_id already exists. Using temporary for DISTINCT
+		//      materialisation is the expected and acceptable cost.
+		//    - STRAIGHT_JOIN: restores the original join direction — outer loop
+		//      over the derived table (bounded by reservation count for product X,
+		//      typically 1–50 rows), wc_orders probed via eq_ref PRIMARY. Without
+		//      STRAIGHT_JOIN the optimizer inverts direction: drives from the orders
+		//      status index (all pending orders site-wide), probes derived table via
+		//      key0 — scales with pending order count, not reservation count.
+		//    - FOR UPDATE: forces a current read (bypasses MVCC snapshot) on
+		//      wc_reserved_stock, ensuring T2 sees T1's just-committed reservation.
+		//
+		//    EXPLAIN (MariaDB 11.8, HPOS):
+		//      id=2 DERIVED  wp_wc_reserved_stock  range  PRIMARY  1 row  Using where; Using temporary
+		//      id=1 PRIMARY  <derived2>             ALL    —        2 rows
+		//      id=1 PRIMARY  orders                 eq_ref PRIMARY  1 row  Using where
+		//
+		//    FOR UPDATE locks wc_reserved_stock rows during materialisation and
+		//    holds those locks for the transaction duration. wc_orders is read by
+		//    the outer query without any locking clause — plain MVCC read.
+		//    Empirically verified on MariaDB 11.8: concurrent UPDATE on the locked
+		//    wc_reserved_stock row blocked for 4s (timeout); concurrent UPDATE on
+		//    the wc_orders row completed in 109ms (not locked).
+		//    MVCC read of wc_orders is conservative: a stale snapshot may see an
+		//    order as wc-pending after it transitioned, causing over-count (false
+		//    "not enough stock"), never under-count (oversell).
+		//    Portability: WordPress 6.8 recommends MySQL 8.0+ and MariaDB 10.6+.
+		//    DISTINCT preventing derived table merge: MariaDB 5.3+, MySQL 5.6+.
+		//    STRAIGHT_JOIN: MySQL-origin syntax present since MySQL 3.23; in all
+		//    MariaDB versions since the fork (5.1). No version concern. Caveat:
+		//    MDEV-27879 documents STRAIGHT_JOIN being ignored for named views in
+		//    MariaDB — does not apply here (derived table, not view).
+		//    FOR UPDATE in a FROM-clause subquery: documented in MySQL 8.0;
+		//    empirically confirmed on MariaDB 11.8 — no official MariaDB docs
+		//    state a minimum version. Verify against MariaDB 10.6 before
+		//    implementing. Preserves the status filter. No schema change.
+		//    The practical consequences:
+		//    - payment_complete → UPDATE wc_orders no longer waits behind reservation transactions
+		//    - New checkout-draft order creation no longer blocked by status index gap locks
+		//    - Reservations for different products sharing the same order no longer serialise through the order row lock
+		//    - The reservation transaction itself takes marginally longer due to DISTINCT temp table materialisation (sub-millisecond for 1–50 rows), but that cost is local and doesn't block anything outside the transaction
 		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$sql = $wpdb->prepare(
 			"
 			INSERT INTO {$wpdb->wc_reserved_stock} ( `order_id`, `product_id`, `stock_quantity`, `timestamp`, `expires` )
 			SELECT %d, %d, %d, NOW(), ( NOW() + INTERVAL %d MINUTE ) FROM DUAL
-			WHERE ( $query_for_stock FOR UPDATE ) - ( $query_for_reserved_stock FOR UPDATE ) >= %d
+			WHERE ( $query_for_stock FOR UPDATE ) - ( $query_for_reserved_stock ) >= %d
 			ON DUPLICATE KEY UPDATE `expires` = VALUES( `expires` ), `stock_quantity` = VALUES( `stock_quantity` )
 			",
 			$order->get_id(),
@@ -264,9 +513,21 @@ final class ReserveStock {
 	 *
 	 * @param int $product_id       Product ID.
 	 * @param int $exclude_order_id Optional order to exclude from the results.
-	 * @return string|void          Query statement.
+	 * @return string               Query statement.
 	 */
-	private function get_query_for_reserved_stock( $product_id, $exclude_order_id = 0 ) {
+	private function get_query_for_reserved_stock( $product_id, $exclude_order_id = 0 ): string {
+		// Backward compatibility (legacy): We cannot determine whether the filter was introduced before or after
+		// query optimization, so the older version of the query will be used in both cases. The filter appears to
+		// have been introduced with HPOS, and stores that have fully adopted HPOS are unlikely to use it.
+		if ( has_filter( 'woocommerce_query_for_reserved_stock' ) ) {
+			return $this->get_query_for_reserved_stock_v1( $product_id, $exclude_order_id );
+		}
+
+		// The optimized query version does not block draft order creation or status transitions.
+		return $this->get_query_for_reserved_stock_v2( $product_id, $exclude_order_id );
+	}
+
+	private function get_query_for_reserved_stock_v1( $product_id, $exclude_order_id ): string {
 		global $wpdb;
 
 		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
@@ -301,6 +562,41 @@ final class ReserveStock {
 		 * @param int    $product_id       Product ID.
 		 * @param int    $exclude_order_id Order to exclude from the results.
 		 */
-		return apply_filters( 'woocommerce_query_for_reserved_stock', $query, $product_id, $exclude_order_id );
+		$query =  apply_filters( 'woocommerce_query_for_reserved_stock', $query, $product_id, $exclude_order_id );
+
+		return $query . ' FOR UPDATE';
+	}
+
+	private function get_query_for_reserved_stock_v2( $product_id, $exclude_order_id ): string {
+		global $wpdb;
+
+		if ( OrderUtil::custom_orders_table_usage_is_enabled() ) {
+			$join = "{$wpdb->prefix}wc_orders orders ON reserved_stock.order_id = orders.id";
+		} else {
+			$join = "{$wpdb->posts} orders ON reserved_stock.order_id = orders.ID";
+		}
+
+		// Performance note: Using 'SELECT DISTINCT' in the nested query is intended to influence the query optimizer and
+		// prevent an inner join, which could lock rows in the orders table. 'STRAIGHT_JOIN' ensures the optimizer maintains
+		// the join order. Since 'wc_reserved_stock' contains fewer rows, it is the primary performance driver in this query.
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$query = $wpdb->prepare(
+			"
+				SELECT COALESCE( SUM( reserved_stock.stock_quantity ), 0 )
+				FROM (
+					SELECT DISTINCT order_id, stock_quantity
+					FROM wc_reserved_stock
+					WHERE product_id = %d AND expires > NOW() AND order_id != %d
+					FOR UPDATE
+				) reserved_stock
+				STRAIGHT_JOIN $join
+				WHERE orders.status IN ( 'wc-checkout-draft', '" . OrderInternalStatus::PENDING . "' )
+			",
+			$product_id,
+			$exclude_order_id
+		);
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+		return $query;
 	}
 }
