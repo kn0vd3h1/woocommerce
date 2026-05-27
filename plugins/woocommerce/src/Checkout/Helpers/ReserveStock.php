@@ -219,7 +219,7 @@ final class ReserveStock {
 		$query_for_stock          = \WC_Data_Store::load( 'product' )->get_query_for_stock( $product_id );
 		$query_for_reserved_stock = $this->get_query_for_reserved_stock( $product_id, $order->get_id() );
 
-		// Performance note: this is pessimistic locking, which requires InnoDB table types to function properly.
+		// Performance note: this method uses pessimistic locking and requires InnoDB table types to function correctly.
 		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$sql = $wpdb->prepare(
 			"
@@ -236,8 +236,9 @@ final class ReserveStock {
 		);
 		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
-		// Retry operations in high-contention environments when error codes 1213, 1205, or 1020 occur. Because error messages
-		// may be localized, and we do not have a reliable way to identify error codes, we use a generalized approach here.
+		// Retry operations in high-contention environments if error codes 1213, 1205, or 1020 occur. Since error
+		// messages may be localized and we cannot reliably identify these codes, we use a generalized approach. Do
+		// not remove this loop; it is required for the 'LOCK IN SHARE MODE' locking mode in the SQL above.
 		for ( $attempt = 0; $attempt < 3; ++$attempt ) {
 			$result = $wpdb->query( $sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 			if ( false !== $result ) {
